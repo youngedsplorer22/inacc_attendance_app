@@ -17,7 +17,7 @@ import base64
 import urllib.request
 import urllib.error
 from pathlib import Path
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.rows import dict_row
@@ -44,7 +44,7 @@ ADMIN_TOKEN_SECRET = os.getenv("ADMIN_TOKEN_SECRET")
 admin_security = HTTPBearer(auto_error=False)
 app = FastAPI(
     title="INAAC Attendance API",
-    description="Participant lookup and four-day attendance management.",
+    description="Participant lookup and five-day attendance management.",
     version="1.1.0",
 )
 cloudinary.config(
@@ -92,15 +92,18 @@ DOUBLETICK_API_URL = (
 INAAC_EVENT_START_DATE = date.fromisoformat(
     os.getenv("INAAC_EVENT_START_DATE", "2026-12-01")
 )
+INAAC_EVENT_DAYS = 5
 INAAC_TIMEZONE = ZoneInfo("Asia/Kolkata")
 def get_current_event_day():
     """
-    Automatically calculate INAAC event day using Indian Standard Time.
-    Returns 1-4 during the event, otherwise None.
+    Calculate the current INAAC event day using Indian Standard Time.
+    Returns:
+        1 to 5 during the event.
+        None outside the event dates.
     """
     today = datetime.now(INAAC_TIMEZONE).date()
     day_number = (today - INAAC_EVENT_START_DATE).days + 1
-    if 1 <= day_number <= 4:
+    if 1 <= day_number <= INAAC_EVENT_DAYS:
         return day_number
     return None
 def normalize_whatsapp_number(raw_number):
@@ -231,7 +234,7 @@ def get_connection():
         row_factory=dict_row,
     )
 class AttendanceRequest(BaseModel):
-    event_day: int = Field(ge=1, le=4)
+    event_day: int = Field(ge=1, le=5)
 class ParticipantUpdateRequest(BaseModel):
     roll_no: str | None = Field(default=None, max_length=30)
     child_name: str | None = Field(default=None, max_length=200)
@@ -265,13 +268,34 @@ def health():
             status_code=503,
             detail="Database connection failed. Check backend configuration.",
         )
+@app.get("/api/v1/event/current-day")
+def get_event_current_day():
+    today = datetime.now(INAAC_TIMEZONE).date()
+    event_day = get_current_event_day()
+
+    return {
+        "success": True,
+        "event_name": "INAAC",
+        "event_start_date": INAAC_EVENT_START_DATE.isoformat(),
+        "event_end_date": (
+            INAAC_EVENT_START_DATE
+            + timedelta(days=INAAC_EVENT_DAYS - 1)
+        ).isoformat(),
+        "today": today.isoformat(),
+        "event_day": event_day,
+        "event_label": (
+            f"Day {event_day}" if event_day else "Outside event dates"
+        ),
+        "is_event_day": event_day is not None,
+        "timezone": "Asia/Kolkata",
+    }
 # --------------------------------------------------
 # PARTICIPANT LOOKUP
 # --------------------------------------------------
 @app.get("/api/v1/participants/{roll_no}")
 def get_participant(
     roll_no: str,
-    event_day: int = Query(default=1, ge=1, le=4),
+    event_day: int = Query(default=1, ge=1, le=5),
 ):
     code = roll_no.strip()
     if not code or len(code) > 30:
@@ -421,7 +445,21 @@ def mark_present(
     request: AttendanceRequest,
 ):
     code = roll_no.strip()
-    whatsapp_event_day = get_current_event_day() or request.event_day
+    current_event_day = get_current_event_day()
+    if current_event_day is None:
+        raise HTTPException(
+            status_code=400,
+            detail="INAAC attendance can only be recorded from 1 to 5 December 2026.",
+        )
+    if request.event_day != current_event_day:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Incorrect event day. The current event day is "
+                f"Day {current_event_day}."
+            ),
+        )
+    whatsapp_event_day = current_event_day
     with get_connection() as conn:
         # Lock participant to prevent simultaneous updates.
         participant = conn.execute(
@@ -531,7 +569,21 @@ def mark_dispersal(
     request: AttendanceRequest,
 ):
     code = roll_no.strip()
-    whatsapp_event_day = get_current_event_day() or request.event_day
+    current_event_day = get_current_event_day()
+    if current_event_day is None:
+        raise HTTPException(
+            status_code=400,
+            detail="INAAC attendance can only be recorded from 1 to 5 December 2026.",
+        )
+    if request.event_day != current_event_day:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Incorrect event day. The current event day is "
+                f"Day {current_event_day}."
+            ),
+        )
+    whatsapp_event_day = current_event_day
     with get_connection() as conn:
         # Lock participant during dispersal.
         participant = conn.execute(
